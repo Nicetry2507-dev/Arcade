@@ -636,7 +636,7 @@ class MissionRenderer:
         clock = f"T{sign} {tt // 3600:02d}:{tt % 3600 // 60:02d}:{tt % 60:02d}"
         d.text((W / 2, y0 + 24), clock, fill=WHITE, font=font(30, True), anchor="mm")
         d.text((W / 2, y0 + 50), rk.name.upper(), fill=DIM, font=font(12, True), anchor="mm")
-        tl_x0, tl_x1 = 410, W - 410
+        tl_x0, tl_x1 = 450, W - 450
         ty = y0 + 96
         ev = [e for e in self.ev if e.key not in ("impact",)]
         span = max(e.t for e in ev) * 1.04 + 1
