@@ -16,6 +16,7 @@ from PIL import Image, ImageTk
 import physics as P
 import model as M
 from rockets import ROCKETS, E
+from missions import MISSIONS
 from render import MissionRenderer, W as RW, H as RH
 from model_render import ModelRenderer, MW, MH
 
@@ -245,6 +246,114 @@ class LaunchTab:
         self.draw()
 
 
+
+# ===================================================================== Real missions tab
+OUTCOME_MARK = {"success": "✓", "partial": "◐", "failure": "✗"}
+OUTCOME_TEXT = {"success": "Success", "partial": "Partly successful", "failure": "Failure"}
+
+
+class MissionsTab:
+    def __init__(self, nb, app):
+        self.app = app
+        f = ttk.Frame(nb, padding=10)
+        nb.add(f, text="  Real missions  ")
+        left = ttk.Frame(f, width=380)
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+        ttk.Label(left, text="Real missions", style="H.TLabel").pack(anchor="w")
+        ttk.Label(left, text="Real flights, re-flown with this app's physics.  ✓ success  ◐ partial  ✗ failure",
+                  style="Muted.TLabel", wraplength=370).pack(anchor="w", pady=(0, 6))
+        tf = ttk.Frame(left)
+        tf.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tf, columns=("date",), show="tree headings", height=14, selectmode="browse")
+        self.tree.heading("#0", text="Mission")
+        self.tree.heading("date", text="Date")
+        self.tree.column("#0", width=230, stretch=True)
+        self.tree.column("date", width=120, anchor="w")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self.by_iid = {}
+        for r in ROCKETS:
+            ms = [m for m in MISSIONS if m.rocket == r.name]
+            if not ms:
+                continue
+            parent = self.tree.insert("", "end", text=r.name, open=True)
+            for m in ms:
+                iid = self.tree.insert(parent, "end", text=f"{OUTCOME_MARK[m.outcome]}  {m.name}", values=(m.date,))
+                self.by_iid[iid] = m
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.title = ttk.Label(left, text="", font=("Segoe UI Semibold", 15), wraplength=370)
+        self.title.pack(anchor="w", pady=(8, 0))
+        self.meta = ttk.Label(left, text="", style="Muted.TLabel", wraplength=370, justify="left")
+        self.meta.pack(anchor="w")
+        self.summary = ttk.Label(left, text="", wraplength=370, justify="left")
+        self.summary.pack(anchor="w", pady=(4, 0))
+        ttk.Label(left, text="Crew-loss accidents (Challenger, Columbia) are not replayed here.", style="Muted.TLabel",
+                  wraplength=370).pack(anchor="w", side="bottom", pady=(6, 0))
+
+        right = ttk.Frame(f)
+        right.pack(side="left", fill="both", expand=True, padx=(12, 0))
+        self.view = ImageView(right, RW / RH)
+        self.view.pack(fill="both", expand=True)
+        self.player = Player(right, [1, 2, 5, 10, 30, 100], self.draw)
+        self.player.frame.pack(fill="x", pady=(6, 0))
+        self.renderer = None
+        self.res = None
+        first = next(iter(self.by_iid))
+        self.tree.selection_set(first)
+        self.tree.see(first)
+
+    def select(self, name):
+        for iid, m in self.by_iid.items():
+            if m.name == name:
+                self.tree.selection_set(iid)
+                self.tree.see(iid)
+                self.load(m)
+                return
+
+    def on_select(self, _e=None):
+        sel = self.tree.selection()
+        if sel and sel[0] in self.by_iid:
+            self.load(self.by_iid[sel[0]])
+
+    def load(self, m):
+        r = next(x for x in ROCKETS if x.name == m.rocket)
+        self.app.root.configure(cursor="watch")
+        self.app.root.update_idletasks()
+        res = P.simulate(r, payload_t=m.payload_t, target_km=m.target_km, mission=m)
+        self.app.root.configure(cursor="")
+        self.res = res
+        self.renderer = MissionRenderer(res)
+        if res.lost_t is not None:
+            end = res.lost_t + 12
+        else:
+            end = (res.orbit_t or res.samples[-1].t) + 90
+        end = min(end, res.samples[-1].t + (12 if res.lost_t is not None else 0))
+        self.player.set_range(-10.0, end)
+        self.player.playing = False
+        self.player.toggle()
+        self.title.configure(text=f"{OUTCOME_MARK[m.outcome]}  {m.name}")
+        meta = [f"{m.rocket} · {m.date}", f"Payload: {m.payload}", f"Result: {OUTCOME_TEXT[m.outcome]}"]
+        if m.crew:
+            meta.insert(1, f"Crew: {m.crew}")
+        if m.config_note:
+            meta.append(m.config_note)
+        self.meta.configure(text="\n".join(meta))
+        self.summary.configure(text=m.summary)
+        if self.app.data_tab is not None:
+            self.app.data_tab.load(res)
+
+    def draw(self):
+        if self.renderer:
+            self.view.show(self.renderer.frame(self.player.t, anim=time.perf_counter()))
+
+    def tick(self):
+        self.player.tick()
+        self.draw()
+
+
 # ===================================================================== Flight data tab
 class DataTab:
     def __init__(self, nb):
@@ -266,8 +375,9 @@ class DataTab:
 
     def load(self, res):
         r = res.rocket
-        self.title.configure(text=r.name)
-        stats = [("Outcome", res.outcome.replace("orbit", "orbit ✓") if res.outcome == "orbit" else res.outcome),
+        m = getattr(res, "mission", None)
+        self.title.configure(text=f"{m.name} ({r.name})" if m else r.name)
+        stats = [("Outcome", {"orbit": "orbit ✓", "lost": "vehicle lost ✗", "suborbital-planned": "planned suborbital test ✓"}.get(res.outcome, res.outcome)),
                  ("Orbit", f"{res.periapsis/1000:,.0f} × {res.apoapsis/1000:,.0f} km" if res.outcome in ("orbit", "low orbit") else "—"),
                  ("Liftoff mass", f"{res.liftoff_mass_t:,.0f} t"),
                  ("Liftoff thrust", f"{res.liftoff_thrust_kn:,.0f} kN"),
@@ -280,7 +390,7 @@ class DataTab:
         for e in res.events:
             self.log.insert("end", f"T+{fmt_t(e.t):>7}  {e.label}\n")
         S = res.samples
-        tend = (res.orbit_t or S[-1].t) * 1.15
+        tend = (res.lost_t or res.orbit_t or S[-1].t) * 1.15
         S = [s for s in S if s.t <= tend]
         t = [s.t / 60 for s in S]
         self.fig.clear()
@@ -531,6 +641,7 @@ class App:
         self.nb.pack(fill="both", expand=True)
         self.data_tab = None
         self.launch_tab = LaunchTab(self.nb, self)
+        self.missions_tab = MissionsTab(self.nb, self)
         self.data_tab = DataTab(self.nb)
         self.data_tab.load(self.launch_tab.res)
         self.model_tab = ModelTab(self.nb, self)
@@ -542,7 +653,9 @@ class App:
             cur = self.nb.index(self.nb.select())
             if cur == 0:
                 self.launch_tab.tick()
-            elif cur == 2:
+            elif cur == 1:
+                self.missions_tab.tick()
+            elif cur == 3:
                 self.model_tab.tick()
         except Exception:
             import traceback
@@ -581,9 +694,12 @@ def main():
             (at_time("Falcon 9 Block 5", 160), 1200, "launch_f9_sep.png"),
             (at_time("Starship", 40), 1500, "launch_starship.png"),
             (at_time("Space Shuttle", 20), 1500, "launch_shuttle.png"),
-            (lambda: app.nb.select(1), 1500, "flight_data.png"),
-            (lambda: (app.nb.select(2), setattr(app.model_tab.player, "playing", False), setattr(app.model_tab.player, "t", 6.0)), 1500, "model.png"),
-            (lambda: app.nb.select(3), 1200, "engines.png"),
+            (lambda: (app.nb.select(1), app.missions_tab.select("CRS-7"), setattr(app.missions_tab.player, "playing", False), setattr(app.missions_tab.player, "t", 141.0)), 2000, "mission_crs7.png"),
+            (lambda: (app.missions_tab.select("Apollo 13"), setattr(app.missions_tab.player, "playing", False), setattr(app.missions_tab.player, "t", 340.0)), 2000, "mission_apollo13.png"),
+            (lambda: (app.missions_tab.select("Starship Flight 1"), setattr(app.missions_tab.player, "playing", False), setattr(app.missions_tab.player, "t", 185.0)), 2000, "mission_ift1.png"),
+            (lambda: app.nb.select(2), 1500, "flight_data.png"),
+            (lambda: (app.nb.select(3), setattr(app.model_tab.player, "playing", False), setattr(app.model_tab.player, "t", 6.0)), 1500, "model.png"),
+            (lambda: app.nb.select(4), 1200, "engines.png"),
         ]
         t_acc = 2500
         for fn, wait, name in plan:

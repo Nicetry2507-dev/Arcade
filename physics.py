@@ -73,6 +73,8 @@ class Result:
     delta_v: float = 0.0
     liftoff_mass_t: float = 0.0
     liftoff_thrust_kn: float = 0.0
+    mission: object = None
+    lost_t: float = None
 
 
 def apsides(x, y, vx, vy):
@@ -103,10 +105,23 @@ def stage_names(rocket):
     return cut, ign
 
 
-def simulate(rocket: RocketDef, payload_t=None, target_km=None, spin=True, coast_s=1800):
+def simulate(rocket: RocketDef, payload_t=None, target_km=None, spin=True, coast_s=1800, mission=None):
     res = Result(rocket)
+    res.mission = mission
+    ms = mission
     payload = (rocket.payload_t if payload_t is None else payload_t) * 1000
     target = (rocket.target_km if target_km is None else target_km) * 1000
+    cut_peri = (ms.cut_peri_km * 1000) if (ms and ms.cut_peri_km is not None) else (target if target > 0 else None)
+
+    def core_mult(stage, tt):
+        if not ms:
+            return 1.0
+        return max(0.0, 1.0 - sum(f for (te, st_, f) in ms.engine_out if st_ == stage and tt >= te))
+
+    def booster_mult(tt):
+        if ms and ms.booster_loss and tt >= ms.booster_loss[0]:
+            return 1.0 - ms.booster_loss[1]
+        return 1.0
     stages = rocket.stages
     B = rocket.boosters
     diam = max(s.diameter_m for s in stages)
@@ -149,6 +164,8 @@ def simulate(rocket: RocketDef, payload_t=None, target_km=None, spin=True, coast
     maxq_logged = False
     q_prev = 0.0
     stage1_sep_state = None
+    cut_state = False
+    ms_tumble_p0 = [0.0]
 
     def mass():
         m = payload + sum(s.dry_t * 1000 for s in stages[si:]) + sum(fuel[si:])
@@ -180,7 +197,7 @@ def simulate(rocket: RocketDef, payload_t=None, target_km=None, spin=True, coast
         if not burning:
             return ax, ay, q, 0.0, None, 0.0, p_ratio, 0.0, 0.0
         st = stages[si]
-        thr = st.throttle_with_boosters if (have_b and si == 0 and alt > 6000) else 1.0
+        thr = (st.throttle_with_boosters if (have_b and si == 0 and alt > 6000) else 1.0) * core_mult(si, t)
         F = 0.0
         md = 0.0
         for k, c in st.engines:
@@ -190,8 +207,9 @@ def simulate(rocket: RocketDef, payload_t=None, target_km=None, spin=True, coast
         mdb = 0.0
         if have_b and si == 0:
             f, mdot = engine_thrust(B.engine, p_ratio)
-            F += f * B.engines_each * B.count
-            mdb = mdot * B.engines_each  # per booster
+            bm = booster_mult(t)
+            F += f * B.engines_each * B.count * bm
+            mdb = mdot * B.engines_each * bm  # per booster
         a_th = F / m
         # --- steering ---
         h0, h1 = 1000.0, rocket.turn_end_km * 1000
@@ -213,12 +231,15 @@ def simulate(rocket: RocketDef, payload_t=None, target_km=None, spin=True, coast
             vr_des = (target - alt) / 120.0 + (0.0 if last else max(rocket.climb_ms, 0.0))
             vr_des = max(-150.0, min(2000.0, vr_des))
             need = g_eff + (vr_des - vrad) / 50.0
-            s_ = max(-0.25, min(0.8, need / max(a_th, 0.1)))
+            lo = -0.6 if (alt > target * 0.9 and vrad > 0 and a_th > 5.5) else -0.25
+            s_ = max(lo, min(0.8, need / max(a_th, 0.1)))
             p = math.pi / 2 - math.asin(s_)
+        if ms and ms.tumble_t is not None and t >= ms.tumble_t:
+            p = math.radians(ms_tumble_p0[0]) + (t - ms.tumble_t) * 0.9   # spinning end over end
         dx, dy = math.cos(p) * ux + math.sin(p) * ex, math.cos(p) * uy + math.sin(p) * ey
         ax += a_th * dx
         ay += a_th * dy
-        return ax, ay, q, a_th, math.degrees(p), thr, p_ratio, md, mdb
+        return ax, ay, q, a_th, math.degrees(p) % 360, thr, p_ratio, md, mdb
 
     def rec(f):
         nonlocal last_rec
@@ -245,8 +266,18 @@ def simulate(rocket: RocketDef, payload_t=None, target_km=None, spin=True, coast
         burning = (not done_burn) and sep_until is None
         if sep_until is not None and t >= sep_until:
             sep_until = None
-            burning = True
-            res.events.append(Event(t, f"ign{si}", ign_names[si]))
+            if ms and ms.no_ignite == si:
+                done_burn = True
+                burning = False
+                res.events.append(Event(t, "noign", f"{stages[si].name} fails to ignite"))
+            else:
+                burning = True
+                res.events.append(Event(t, f"ign{si}", ign_names[si]))
+        if ms and ms.failure_t is not None and t >= ms.failure_t:
+            res.events.append(Event(t, "lost", ms.failure_text or "Vehicle lost"))
+            res.outcome = "lost"
+            res.lost_t = t
+            break
         r = math.hypot(x, y)
         alt = r - R_EARTH
         if burning or sep_until is not None:
@@ -287,14 +318,20 @@ def simulate(rocket: RocketDef, payload_t=None, target_km=None, spin=True, coast
                     res.events.append(Event(t, "bsep", "Booster separation"))
             # orbit reached?
             final_ok = si == len(stages) - 1 or si > 0
-            if target > 0 and final_ok and si > 0 or (target > 0 and len(stages) == 1):
+            if cut_peri is not None and (si > 0 or len(stages) == 1):
                 apo, peri = apsides(x, y, vx, vy)
-                if peri >= target:
+                if peri >= cut_peri and apo > 100_000:
                     res.events.append(Event(t, f"cut{si}", cut_names[-1] if si == len(stages) - 1 else cut_names[si]))
-                    res.events.append(Event(t, "orbit", "Orbit insertion"))
+                    res.events.append(Event(t, "orbit", "On planned trajectory" if (ms and ms.cut_peri_km is not None and ms.cut_peri_km < 0) else "Orbit insertion"))
                     res.orbit_t = t
+                    res.apoapsis, res.periapsis = apo, peri
+                    cut_state = True
                     done_burn = True
                     t_limit = t + coast_s
+            if not done_burn and fuel[si] <= 0 and ms and ms.no_separation:
+                fuel[si] = 0
+                done_burn = True
+                res.events.append(Event(t, "cut0", "Booster out of propellant"))
             if not done_burn and fuel[si] <= 0:
                 fuel[si] = 0
                 res.events.append(Event(t, f"cut{si}", cut_names[si]))
@@ -315,22 +352,28 @@ def simulate(rocket: RocketDef, payload_t=None, target_km=None, spin=True, coast
             rec(f)
 
         if r < R_EARTH - 10 and t > 2:
-            res.outcome = "crash"
-            res.events.append(Event(t, "impact", "Vehicle lost"))
+            planned = ms and ms.cut_peri_km is not None and ms.cut_peri_km < 0 and done_burn
+            res.outcome = "suborbital-planned" if planned else "crash"
+            res.events.append(Event(t, "splash", "Splashdown") if planned else Event(t, "impact", "Vehicle lost"))
             rec(f)
             break
         if r > 40 * R_EARTH:
             res.outcome = "escape"
             break
-    rec(forces(x, y, vx, vy, False))
+    if res.outcome != "lost":
+        rec(forces(x, y, vx, vy, False))
 
-    res.apoapsis, res.periapsis = apsides(x, y, vx, vy)
+    if not cut_state or res.outcome != "suborbital-planned":
+        if not cut_state:
+            res.apoapsis, res.periapsis = apsides(x, y, vx, vy)
     if res.max_q > 1000:
         res.events.append(Event(res.max_q_t, "maxq", "Max-Q"))
     if res.periapsis > ATMO_TOP and not any(e.key == "orbit" for e in res.events):
         burn_end = max(e.t for e in res.events if e.key.startswith("cut"))
         res.events.append(Event(burn_end, "orbit", "Orbit insertion"))
         res.orbit_t = burn_end
+    if ms and ms.cut_peri_km is not None and ms.cut_peri_km < 0 and res.outcome != "lost":
+        res.outcome = "suborbital-planned"
     if not res.outcome:
         res.outcome = "orbit" if res.periapsis > ATMO_TOP else ("suborbital" if res.periapsis < 0 else "low orbit")
     res.events.sort(key=lambda e: e.t)

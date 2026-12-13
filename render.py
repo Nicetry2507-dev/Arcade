@@ -317,6 +317,19 @@ class MissionRenderer:
         self.s1 = result.stage1_track
         self._static_hud = self._make_static_hud()
         self.sky_cache = {}
+        self.mission = getattr(result, "mission", None)
+        self.lost_t = getattr(result, "lost_t", None)
+        self.captions = []
+        if self.mission:
+            evt = {e.key: e.t for e in self.ev}
+            for when, text in self.mission.captions:
+                if isinstance(when, str):
+                    k = when[1:]
+                    if k not in evt:
+                        continue
+                    when = evt[k] + 1.0
+                self.captions.append((when, text))
+            self.captions.sort()
 
     # ---- telemetry
     def at(self, t):
@@ -334,7 +347,8 @@ class MissionRenderer:
         w = P.SPIN / P.R_EARTH
         def rel(s):
             return math.hypot(s.vx - w * s.y, s.vy + w * s.x)
-        return dict(alt=lerp(a.alt, b.alt, k), speed=lerp(rel(a), rel(b), k), pitch=lerp(a.pitch, b.pitch, k),
+        pb = b.pitch if abs(b.pitch - a.pitch) < 180 else a.pitch
+        return dict(alt=lerp(a.alt, b.alt, k), speed=lerp(rel(a), rel(b), k), pitch=lerp(a.pitch, pb, k),
                     q=lerp(a.q, b.q, k), g=lerp(a.g, b.g, k), stage=a.stage, boosters=a.boosters, firing=a.firing,
                     throttle=a.throttle, p=lerp(a.p_ratio, b.p_ratio, k), down=lerp(a.downrange, b.downrange, k),
                     x=lerp(a.x, b.x, k), y=lerp(a.y, b.y, k))
@@ -378,6 +392,10 @@ class MissionRenderer:
         if t < 0:
             T["firing"] = t > -2.5          # engines light a moment before liftoff
             T["boosters"] = True
+        lost = self.lost_t is not None and t >= self.lost_t
+        boom = lost and (self.mission is None or self.mission.failure_kind == "explode")
+        if lost:
+            T["firing"] = False
         alt = T["alt"]
         img = self.sky(alt)
         d = ImageDraw.Draw(img, "RGBA")
@@ -431,14 +449,84 @@ class MissionRenderer:
         # debris: separated pieces drift away
         self._debris(img, t, rocket_y, T)
 
-        # rocket + plume
-        self._rocket(img, t, anim, rocket_y, T)
+        # rocket + plume (or what is left of it)
+        if not boom:
+            self._rocket(img, t, anim, rocket_y, T, fade=(max(0.0, 1 - (t - self.lost_t) / 6) if lost else 1.0))
+        if boom:
+            self._explosion(img, t - self.lost_t, rocket_y)
 
         # overlays
         self._hud(img, t, T)
         self._engine_cam(img, t, anim, T)
         self._minimap(img, t)
+        if self.mission:
+            self._caption(img, t)
         return img
+
+    def _explosion(self, img, dt, ry):
+        layer = Image.new("RGBA", (W // 2, H // 2), (0, 0, 0, 0))
+        d = ImageDraw.Draw(layer)
+        cx, cy = W / 4, (ry - self.ppm * 20) / 2
+        rnd = random.Random(11)
+        k = min(1.0, dt / 1.2)
+        fade = max(0.0, 1 - dt / 9)
+        # smoke cloud
+        for j in range(14):
+            a = rnd.uniform(0, 6.28)
+            rr = (20 + 70 * k) * rnd.uniform(0.4, 1.0)
+            x, y = cx + math.cos(a) * rr, cy + math.sin(a) * rr + dt * 4
+            sz = (16 + 40 * k) * rnd.uniform(0.6, 1.2)
+            g = int(70 + 40 * rnd.random())
+            d.ellipse([x - sz, y - sz, x + sz, y + sz], fill=(g, g, g, int(170 * fade)))
+        # fireball
+        if dt < 3.5:
+            f2 = max(0.0, 1 - dt / 3.5)
+            for rr_, col in [(60, (255, 120, 30)), (38, (255, 200, 80)), (18, (255, 250, 220))]:
+                rad = rr_ * (0.4 + 1.2 * k)
+                d.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=col + (int(235 * f2),))
+        layer = layer.filter(ImageFilter.GaussianBlur(3)).resize((W, H), Image.BILINEAR)
+        img.paste(layer, (0, 0), layer)
+        # burning debris streaks
+        d2 = ImageDraw.Draw(img, "RGBA")
+        for j in range(26):
+            ang = rnd.uniform(0, 6.28)
+            sp = rnd.uniform(40, 160)
+            x = W / 2 + math.cos(ang) * sp * dt
+            y = cy * 2 + math.sin(ang) * sp * dt + 25 * dt * dt
+            a = int(255 * fade)
+            d2.line([(x, y), (x - math.cos(ang) * 14, y - math.sin(ang) * 14 - 6)], fill=(255, 170, 60, a), width=2)
+
+    def _caption(self, img, t):
+        m = self.mission
+        d = ImageDraw.Draw(img, "RGBA")
+        x0, y0 = 20, 20
+        d.rounded_rectangle([x0, y0, x0 + 470, y0 + 58], 8, fill=(4, 6, 12, 185))
+        d.text((x0 + 14, y0 + 10), m.name.upper(), fill=WHITE, font=font(17, True))
+        d.text((x0 + 14, y0 + 34), f"{m.date}  ·  {m.payload}"[:68], fill=DIM, font=font(12))
+        cur = None
+        for when, text in self.captions:
+            if t >= when:
+                cur = (when, text)
+        if self.lost_t is not None and t >= self.lost_t:
+            cur = (self.lost_t, m.failure_text or "Vehicle lost")
+            col = (255, 110, 90)
+        else:
+            col = ORANGE
+        if cur and t - cur[0] < 14:
+            words = cur[1].split()
+            lines, line = [], ""
+            for w_ in words:
+                if len(line) + len(w_) > 54:
+                    lines.append(line)
+                    line = w_
+                else:
+                    line = (line + " " + w_).strip()
+            lines.append(line)
+            h = 16 + 22 * len(lines)
+            d.rounded_rectangle([x0, y0 + 66, x0 + 470, y0 + 66 + h], 8, fill=(4, 6, 12, 185))
+            d.rectangle([x0, y0 + 66, x0 + 4, y0 + 66 + h], fill=col)
+            for i, ln in enumerate(lines):
+                d.text((x0 + 16, y0 + 74 + i * 22), ln, fill=WHITE, font=font(15, True))
 
     def _ground(self, d, gy, anim):
         if gy < H:
@@ -481,7 +569,7 @@ class MissionRenderer:
             self.cache[key] = build_stack(self.rocket, si, boosters, fairing, self.ppm)
         return self.cache[key]
 
-    def _rocket(self, img, t, anim, rocket_y, T):
+    def _rocket(self, img, t, anim, rocket_y, T, fade=1.0):
         si = min(self.stage_index(t), len(self.rocket.stages) - 1)
         fairing = bool(self.rocket.fairing_m) and (self.fair_t is None or t < self.fair_t)
         part, pad = self._part(si, T["boosters"], fairing)
@@ -520,6 +608,8 @@ class MissionRenderer:
             flame = flame.filter(ImageFilter.GaussianBlur(3 + 4 * vac))
         flame = flame.resize((Lw, Lh), Image.BILINEAR)
         ang = -min(T["pitch"] * 0.6, 55)
+        if self.mission and self.mission.tumble_t is not None and t >= self.mission.tumble_t:
+            ang = -T["pitch"]
         pivot = (Lw / 2, noz_y - spr.height * 0.35)
         rl = rocket_layer.rotate(ang, resample=Image.BICUBIC, center=pivot, expand=False)
         fl = flame.rotate(ang, resample=Image.BILINEAR, center=pivot, expand=False)
@@ -536,6 +626,8 @@ class MissionRenderer:
             region.paste(fpart, (0, 0), mask)
             region = ImageChops.add(region, fpart.point(lambda v: v // 3))
             img.paste(region, (x0, y0))
+        if fade < 1.0:
+            rl.putalpha(rl.split()[3].point(lambda v: int(v * fade)))
         img.paste(rl, (px, py), rl)
 
     def _debris(self, img, t, rocket_y, T):
@@ -581,12 +673,22 @@ class MissionRenderer:
         d.text((cx, cy + 14), unit, fill=DIM, font=font(11), anchor="mm")
         d.text((cx, cy + r + 6), label, fill=DIM, font=font(11, True), anchor="mm")
 
-    def _engine_map(self, d, cx, cy, r, stage, lit, boosters=None, b_lit=False, label=""):
+    def _engine_map(self, d, cx, cy, r, stage, lit, boosters=None, b_lit=False, label="", n_out=0):
         d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(110, 118, 140), width=2)
         pts = stage_engines(stage)
         er = max(2.2, r * (0.13 if len(pts) > 12 else 0.2 if len(pts) > 5 else 0.3))
-        for key, (x, y) in pts:
+        # failed engines: spread around the outer ring (or the centre engine for 5-engine Saturn stages)
+        order = list(range(len(pts)))
+        if len(pts) == 5:
+            order = [0] + order[1:]
+        else:
+            order = order[::-1]
+        dead = set(order[:n_out])
+        for idx, (key, (x, y)) in enumerate(pts):
             ex, ey = cx + x * r * 0.85, cy + y * r * 0.85
+            if idx in dead:
+                d.ellipse([ex - er, ey - er, ex + er, ey + er], fill=(90, 20, 20), outline=(255, 90, 80), width=1)
+                continue
             if lit:
                 d.ellipse([ex - er - 2, ey - er - 2, ex + er + 2, ey + er + 2], fill=(255, 140, 40, 90))
                 d.ellipse([ex - er, ey - er, ex + er, ey + er], fill=(255, 210, 120))
@@ -607,6 +709,13 @@ class MissionRenderer:
         if label:
             d.text((cx, cy + r + 12), label, fill=DIM, font=font(10, True), anchor="mm")
 
+    def _n_out(self, stage_i, t):
+        if not self.mission:
+            return 0
+        frac = sum(f for (te, st_, f) in self.mission.engine_out if st_ == stage_i and t >= te)
+        n = sum(c for _, c in self.rocket.stages[stage_i].engines)
+        return min(n, int(round(frac * n)))
+
     def _hud(self, img, t, T):
         img.paste(self._static_hud, (0, H - BAND - 40), self._static_hud)
         d = ImageDraw.Draw(img, "RGBA")
@@ -621,7 +730,7 @@ class MissionRenderer:
         self._gauge(d, 190, y0 + 82, 44, a1 / 1000, 300, "ALTITUDE", "KM", "{:,.1f}")
         st1_lit = T["firing"] and si == 0
         self._engine_map(d, 300 if not rk.boosters else 320, y0 + 78, 34, rk.stages[0], st1_lit,
-                         boosters=rk.boosters is not None and T["boosters"], b_lit=st1_lit and T["boosters"])
+                         boosters=rk.boosters is not None and T["boosters"], b_lit=st1_lit and T["boosters"], n_out=self._n_out(0, t))
         # right: upper stage telemetry
         if nst > 1:
             up = rk.stages[max(1, min(si, nst - 1))]
@@ -629,7 +738,7 @@ class MissionRenderer:
             d.text((W - 36, y0 + 10), name, fill=WHITE, font=font(13, True), anchor="ra")
             self._gauge(d, W - 190, y0 + 82, 44, T["speed"] * 3.6, 30000, "SPEED", "KM/H", "{:,.0f}")
             self._gauge(d, W - 80, y0 + 82, 44, T["alt"] / 1000, 300 if T["alt"] < 300_000 else 2000, "ALTITUDE", "KM", "{:,.1f}")
-            self._engine_map(d, W - 300, y0 + 78, 30, up, T["firing"] and si >= 1)
+            self._engine_map(d, W - 300, y0 + 78, 30, up, T["firing"] and si >= 1, n_out=self._n_out(max(1, min(si, nst - 1)), t))
         # centre: clock and timeline
         sign = "+" if t >= 0 else "-"
         tt = abs(int(t))
@@ -658,7 +767,8 @@ class MissionRenderer:
                 last_lx = ex
         # current status line
         status = next((e.label for e in reversed(ev) if e.t <= t), "")
-        d.text((W / 2, y0 + 140), status.upper(), fill=ORANGE, font=font(12, True), anchor="mm")
+        lostnow = self.lost_t is not None and t >= self.lost_t
+        d.text((W / 2, y0 + 140), status.upper(), fill=(255, 110, 90) if lostnow or "fail" in status.lower() else ORANGE, font=font(12, True), anchor="mm")
 
     def _engine_cam(self, img, t, anim, T):
         cw, ch = 300, 170
@@ -735,4 +845,4 @@ class MissionRenderer:
 
 
 SHORT = {"liftoff": "Liftoff", "maxq": "Max-Q", "bsep": "Booster sep", "fairing": "Fairing", "orbit": "Orbit",
-         "sep": "Stage sep"}
+         "sep": "Stage sep", "lost": "Lost", "noign": "No ignition", "splash": "Splashdown"}
