@@ -316,7 +316,10 @@ class MissionsTab:
     def on_select(self, _e=None):
         sel = self.tree.selection()
         if sel and sel[0] in self.by_iid:
-            self.load(self.by_iid[sel[0]])
+            m = self.by_iid[sel[0]]
+            if self.res is not None and getattr(self.res, "mission", None) is m:
+                return   # already loaded (avoids reloading when selected from code)
+            self.load(m)
 
     def load(self, m):
         r = next(x for x in ROCKETS if x.name == m.rocket)
