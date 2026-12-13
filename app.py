@@ -395,4 +395,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        import os, traceback
+        log = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "rocketsim_error.log")
+        with open(log, "w") as fh:
+            traceback.print_exc(file=fh)
+        raise

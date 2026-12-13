@@ -11,6 +11,13 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt pyinstaller==6.10.0
+      - name: Run from source first (shows any errors)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath python -ArgumentList "app.py","--screenshot","src_shot.png" -PassThru -NoNewWindow -RedirectStandardError err.txt
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); Get-Content err.txt; throw "source run hung" }
+          Get-Content err.txt
+          if (-not (Test-Path src_shot.png)) { throw "no screenshot from source run" }
       - run: pyinstaller --onefile --windowed --name RocketSim app.py
       - name: Smoke test (open the app and screenshot it)
         shell: pwsh
@@ -19,8 +26,12 @@ jobs:
           if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "app did not close" }
           if (-not (Test-Path shot.png)) { throw "no screenshot" }
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: RocketSim
           path: |
             dist/RocketSim.exe
             shot.png
+            src_shot.png
+            err.txt
+            dist/rocketsim_error.log
