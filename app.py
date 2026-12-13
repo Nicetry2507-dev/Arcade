@@ -31,8 +31,9 @@ class App:
         self.root = root
         root.title("Rocket Trajectory Simulator")
         root.configure(bg=BG)
-        root.geometry("1360x860")
-        root.minsize(1100, 720)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"{min(1400, sw - 40)}x{min(880, sh - 90)}+10+10")
+        root.minsize(900, 600)
         self.result = None
         self.previous = None
 
@@ -55,7 +56,15 @@ class App:
         st.map("Go.TButton", background=[("active", "#ff9a66")])
         st.configure("TButton", background="#24305a", foreground=INK, padding=5)
         st.map("TButton", background=[("active", "#2f3d73")])
-        st.configure("TCombobox", fieldbackground="#0f1630", foreground=INK)
+        st.configure("TCombobox", fieldbackground="#0f1630", foreground=INK, arrowcolor=INK)
+        st.map("TCombobox", fieldbackground=[("readonly", "#0f1630")], foreground=[("readonly", INK)],
+               selectbackground=[("readonly", "#0f1630")], selectforeground=[("readonly", INK)])
+        root.option_add("*TCombobox*Listbox.background", "#0f1630")
+        root.option_add("*TCombobox*Listbox.foreground", INK)
+        st.configure("TCheckbutton", indicatorbackground="#0f1630", indicatorforeground=ACCENT)
+        st.configure("TRadiobutton", indicatorbackground="#0f1630", indicatorforeground=ACCENT)
+        st.map("TCheckbutton", background=[("active", PANEL)])
+        st.map("TRadiobutton", background=[("active", PANEL)])
         st.configure("Horizontal.TScale", background=PANEL)
 
         outer = ttk.Frame(root, style="Root.TFrame")
@@ -236,7 +245,7 @@ class App:
         self.stat_labels = {}
         for i, k in enumerate(["Highest point", "Lowest orbit point", "Top speed", "Burn time", "Max-Q", "Max g", "Rocket Δv"]):
             box = tk.Frame(self.stats, bg=BG)
-            box.grid(row=0, column=i, sticky="w", padx=(0, 22))
+            box.grid(row=i // 4, column=i % 4, sticky="w", padx=(0, 26), pady=(0, 2))
             tk.Label(box, text=k, bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
             lab = tk.Label(box, text="—", bg=BG, fg=INK, font=("Segoe UI Semibold", 14))
             lab.pack(anchor="w")
