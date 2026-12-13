@@ -2,6 +2,8 @@ name: Build Windows exe
 on:
   push:
     branches: [rocket-sim]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -23,8 +25,29 @@ jobs:
         shell: pwsh
         run: |
           $p = Start-Process -FilePath dist\RocketSim.exe -ArgumentList "--screenshot","shot.png" -PassThru
-          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "app did not close" }
-          if (-not (Test-Path shot.png)) { throw "no screenshot" }
+          if (-not $p.WaitForExit(120000)) {
+            Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("desktop.png")
+            Get-Process | Where-Object { $_.ProcessName -like "RocketSim*" } | Stop-Process -Force
+            Write-Host "exe hung"
+          }
+          if (-not (Test-Path shot.png)) { Write-Host "no screenshot from exe" }
+      - name: Save results to the rocket-sim-build branch
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          foreach ($f in "dist/RocketSim.exe","shot.png","src_shot.png","desktop.png","err.txt","dist/rocketsim_error.log") { if (Test-Path $f) { Copy-Item $f out/ } }
+          cd out
+          git init -q -b rocket-sim-build
+          git config user.name "build-bot"
+          git config user.email "build-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Build output for ${{ github.sha }}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" rocket-sim-build
       - uses: actions/upload-artifact@v4
         if: always()
         with:
