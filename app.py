@@ -99,14 +99,14 @@ class Trainer:
         self.t.start()
 
     def set_model(self, model):
-        with self.lock:
-            self.model = model
-            self.want_replay = True
-            while not self.out.empty():
-                try:
-                    self.out.get_nowait()
-                except queue.Empty:
-                    break
+        # no lock: the worker checks after each step whether its model is still the current one
+        self.model = model
+        self.want_replay = True
+        while not self.out.empty():
+            try:
+                self.out.get_nowait()
+            except queue.Empty:
+                break
 
     def _loop(self):
         while not self.stop:
@@ -120,10 +120,9 @@ class Trainer:
                 if self.watch_each and not self.out.empty():
                     time.sleep(0.05)      # wait until the screen has shown the last generation
                     continue
-                with self.lock:
-                    if m is not self.model:
-                        continue
-                    m.step()
+                m.step()
+                if m is not self.model:
+                    continue
                 if self.watch_each:
                     self.want_replay = True
                 self._make_replay(m)
@@ -133,13 +132,11 @@ class Trainer:
                 self.running = False
 
     def _make_replay(self, m):
-        if not self.want_replay:
+        if not self.want_replay or m is not self.model:
             return
-        with self.lock:
-            if m is not self.model:
-                return
-            self.want_replay = False
-            fit, frames, layers, brain = m.replay(8)
+        self.want_replay = False
+        fit, frames, layers, brain = m.replay(8)
+        if m is self.model:
             self.out.put({"model": m, "gen": m.gen, "frames": frames, "layers": layers, "brain": brain,
                           "fit": float(fit[0]), "history": list(m.history), "best": m.best_ever})
 
@@ -748,9 +745,12 @@ def main():
         from PIL import ImageGrab
 
         def grab(name):
-            root.update()
-            x, y = root.winfo_rootx(), root.winfo_rooty()
-            ImageGrab.grab(bbox=(x, y, x + root.winfo_width(), y + root.winfo_height())).save(os.path.join(out, name))
+            try:
+                root.update()
+                x, y = root.winfo_rootx(), root.winfo_rooty()
+                ImageGrab.grab(bbox=(x, y, x + root.winfo_width(), y + root.winfo_height())).save(os.path.join(out, name))
+            except tk.TclError:
+                pass
 
         def coach_demo():
             app.say("you", "Why does it move like that?")
