@@ -61,7 +61,7 @@ def style(root):
 class ImageView(tk.Label):
     """Shows a PIL image scaled to fit; remembers the mapping so clicks land in image coordinates."""
     def __init__(self, parent, aspect, bg=BG):
-        super().__init__(parent, bg=bg, bd=0, highlightthickness=0)
+        super().__init__(parent, bg=bg, bd=0, highlightthickness=0, width=200, height=120)
         self.aspect = aspect
         self.photo = None
         self.geom = (0, 0, 1.0)
@@ -268,7 +268,7 @@ class App:
             bt = ttk.Button(bar, text=f"{s:g}×", width=4, style="Small.TButton", command=lambda s=s: self.set_speed(s))
             bt.pack(side="left", padx=1)
             self.sbtn[s] = bt
-        self.set_speed(1)
+        self.set_speed(2)
         self.watch_each = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="Show every generation (slower training)", variable=self.watch_each).pack(side="left", padx=14)
 
@@ -712,7 +712,10 @@ class App:
             self.idx = 0
         r = self.rep
         fr = r["frames"][min(int(self.idx), n - 1)]
-        self.idx += self.speed
+        now_t = time.perf_counter()
+        dt = min(0.2, now_t - getattr(self, "_last_t", now_t))
+        self._last_t = now_t
+        self.idx += self.speed * dt * 30      # frames were recorded 30 times per simulated second
         m = r["model"]
         focus = fr[1][0]
         cam = float(focus[:, 0].mean())
@@ -725,7 +728,8 @@ class App:
                               gen=r["gen"], title=f"{m.body.name} · {self.challenge} · {m.method}",
                               dist_now=now, best_ever=r["best"] if r["best"] > -1e8 else None)
         self.world.show(img)
-        if int(self.idx) % 2 == 0:
+        if now_t - getattr(self, "_brain_t", 0) > 0.08:
+            self._brain_t = now_t
             labels = view.input_labels(m.body, m.s.eyes, len(m.body.muscles) if (m.method != "Evolution" and m.s.memory) else 0)
             self.brain_view.show(view.draw_brain(440, 330, labels, r["layers"], fr, note=m.method))
         if self.chart_cache is None:
