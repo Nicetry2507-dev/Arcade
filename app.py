@@ -175,7 +175,7 @@ class App:
         self.left.pack_propagate(False)
         center = ttk.Frame(outer, style="Dark.TFrame")
         center.pack(side="left", fill="both", expand=True)
-        right = ttk.Frame(outer, padding=(8, 8), width=450)
+        right = ttk.Frame(outer, padding=(8, 8), width=420)
         right.pack(side="left", fill="y")
         right.pack_propagate(False)
         self._build_left(self.left)
@@ -684,25 +684,34 @@ class App:
         if self.editing:
             return
         tr.watch_each = self.watch_each.get()
+
+        def newest():
+            got = None
+            while True:
+                try:
+                    x = tr.out.get_nowait()
+                except queue.Empty:
+                    break
+                if x["model"] is tr.model:
+                    got = x
+            return got
         if self.rep is None:
-            try:
-                new = tr.out.get_nowait()
-                if new["model"] is tr.model:
-                    self.rep, self.idx, self.chart_cache = new, 0, None
-            except queue.Empty:
+            new = newest()
+            if new:
+                self.rep, self.idx, self.chart_cache = new, 0, None
+                tr.want_replay = True        # start preparing the next one while this plays
+            else:
                 tr.want_replay = True
             if self.rep is None:
                 self.world.show(view.draw_world(WW, WH, self.body, self.challenge, None, 0, title="Growing a brain…"))
                 return
         n = len(self.rep["frames"])
         if self.idx >= n + 30:            # finished, plus a short pause on the last frame
-            try:
-                new = tr.out.get_nowait()
-                if new["model"] is tr.model:
-                    self.rep, self.chart_cache = new, None
-            except queue.Empty:
-                if tr.running:
-                    tr.want_replay = True
+            new = newest()
+            if new:
+                self.rep, self.chart_cache = new, None
+            if tr.running:
+                tr.want_replay = True        # prepare the next one while this plays
             self.idx = 0
         r = self.rep
         fr = r["frames"][min(int(self.idx), n - 1)]
@@ -727,7 +736,7 @@ class App:
             self.chart_view.show(self.chart_cache)
         word = "Generation" if m.method == "Evolution" else "Learning round"
         state = "training" if tr.running else "paused"
-        self.status.configure(text=f"{word} {m.gen} · {state}\nShowing round {r['gen']}'s best creature.")
+        self.status.configure(text=f"{word} {m.gen} · {state}\nOn screen: the best from {word.lower()} {r['gen']}.")
 
 
 def main():
