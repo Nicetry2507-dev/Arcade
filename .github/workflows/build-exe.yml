@@ -1,0 +1,49 @@
+name: Build Creature Lab exe
+on:
+  push:
+    branches: [creature-lab]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pyinstaller==6.11.1
+      - name: Run from source first (shows any errors)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath python -ArgumentList "app.py","--shots","src_shots" -PassThru -NoNewWindow -RedirectStandardError err.txt
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); Get-Content err.txt; throw "source run hung" }
+          Get-Content err.txt
+      - run: pyinstaller --onefile --windowed --name CreatureLab app.py
+      - name: Smoke test the exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\CreatureLab.exe -ArgumentList "--shots","exe_shots" -PassThru
+          if (-not $p.WaitForExit(180000)) {
+            Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("desktop.png")
+            Get-Process | Where-Object { $_.ProcessName -like "CreatureLab*" } | Stop-Process -Force
+            Write-Host "exe hung"
+          }
+      - name: Save results to the creature-lab-build branch
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          foreach ($f in "dist/CreatureLab.exe","desktop.png","err.txt","dist/creaturelab_error.log") { if (Test-Path $f) { Copy-Item $f out/ } }
+          foreach ($d in "src_shots","exe_shots") { if (Test-Path $d) { Copy-Item $d out/ -Recurse } }
+          cd out
+          git init -q -b creature-lab-build
+          git config user.name "build-bot"
+          git config user.email "build-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Build output for ${{ github.sha }}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" creature-lab-build
