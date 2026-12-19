@@ -11,6 +11,8 @@ from tkinter import ttk, filedialog, messagebox
 
 from PIL import Image, ImageTk
 
+import numpy as np
+
 import sim
 import rl
 import coach
@@ -164,6 +166,9 @@ class App:
         self.chat = []
         self.pending_design = None
         self.chart_cache = None
+        self.cam = None
+        self.scale = None
+        self.contacts = []
 
         outer = ttk.Frame(root, style="Dark.TFrame")
         outer.pack(fill="both", expand=True)
@@ -264,13 +269,17 @@ class App:
         bar.pack(fill="x", padx=8, pady=(0, 8))
         ttk.Label(bar, text="Replay speed", background=BG, foreground=MUTED).pack(side="left", padx=(0, 6))
         self.sbtn = {}
-        for s in (0.5, 1, 2, 4):
+        for s in (0.25, 0.5, 1, 2, 4):
             bt = ttk.Button(bar, text=f"{s:g}×", width=4, style="Small.TButton", command=lambda s=s: self.set_speed(s))
             bt.pack(side="left", padx=1)
             self.sbtn[s] = bt
         self.set_speed(2)
         self.watch_each = tk.BooleanVar(value=False)
-        ttk.Checkbutton(bar, text="Show every generation (slower training)", variable=self.watch_each).pack(side="left", padx=14)
+        ttk.Checkbutton(bar, text="Show every generation", variable=self.watch_each).pack(side="left", padx=(14, 6))
+        self.show_rivals = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="Show rivals", variable=self.show_rivals).pack(side="left", padx=6)
+        self.show_trails = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="Footprints & trails", variable=self.show_trails).pack(side="left", padx=6)
 
     def _build_right(self, f):
         self.brain_view = ImageView(f, 440 / 330, bg=PANEL)
@@ -664,6 +673,15 @@ class App:
         ttk.Button(b, text="Cancel", command=top.destroy).pack(side="right")
         ttk.Button(b, text="Save", style="Go.TButton", command=ok).pack(side="right", padx=6)
 
+    def _prep_replay(self):
+        frames = self.rep["frames"]
+        P0 = np.stack([f[1][0] for f in frames])            # (T, N, 2) focus creature
+        G = sim.ground(P0[:, :, 0], self.challenge)
+        touch = P0[:, :, 1] <= G + 0.01
+        self.contacts = [(P0[j, touch[j], 0], G[j, touch[j]]) for j in range(len(frames))]
+        self.scale = view.auto_scale(self.rep["model"].body, WW, WH)
+        self.cam = None
+
     # ------------------------------------------------------------------ main loop
     def loop(self):
         try:
@@ -696,6 +714,7 @@ class App:
             new = newest()
             if new:
                 self.rep, self.idx, self.chart_cache = new, 0, None
+                self._prep_replay()
                 tr.want_replay = True        # start preparing the next one while this plays
             else:
                 tr.want_replay = True
@@ -707,26 +726,55 @@ class App:
             new = newest()
             if new:
                 self.rep, self.chart_cache = new, None
+                self._prep_replay()
+            else:
+                self.cam = None
             if tr.running:
                 tr.want_replay = True        # prepare the next one while this plays
             self.idx = 0
         r = self.rep
-        fr = r["frames"][min(int(self.idx), n - 1)]
+        n = len(r["frames"])
+        fi = min(int(self.idx), n - 1)
+        fr = r["frames"][fi]
         now_t = time.perf_counter()
         dt = min(0.2, now_t - getattr(self, "_last_t", now_t))
         self._last_t = now_t
         self.idx += self.speed * dt * 30      # frames were recorded 30 times per simulated second
         m = r["model"]
         focus = fr[1][0]
-        cam = float(focus[:, 0].mean())
+        com = focus.mean(0)
+        target_x = float(com[0])
+        if self.challenge == "Hill climb":
+            target_y = float(sim.ground(np.array([com[0]]), self.challenge)[0])
+        elif self.challenge == "High jump":
+            target_y = max(0.0, float(com[1]) - 1.0)
+        else:
+            target_y = 0.0
+        if self.cam is None:
+            self.cam = [target_x, target_y]
+        k = min(1.0, dt * 6)
+        self.cam[0] += (target_x - self.cam[0]) * k
+        self.cam[1] += (target_y - self.cam[1]) * k
+        cam = target_x
         if self.challenge == "High jump":
             now = float(focus[:, 1].mean()) - float(r["frames"][0][1][0][:, 1].mean())
         else:
             now = cam - float(r["frames"][0][1][0][:, 0].mean())
         unit = "generation" if m.method == "Evolution" else "learning round"
-        img = view.draw_world(WW, WH, m.body, self.challenge, fr, cam, best_record=r["best"] if r["best"] > 0.3 else None,
+        trail = footprints = None
+        if self.show_trails.get():
+            frames = r["frames"]
+            trail = [frames[j][1][0] for j in range(max(0, fi - 15), fi + 1)]
+            footprints = []
+            for j in range(max(0, fi - 90), fi + 1, 3):
+                xs, gs = self.contacts[j]
+                age = (fi - j) / 30.0
+                footprints += [(x, g, age) for x, g in zip(xs, gs)]
+        img = view.draw_world(WW, WH, m.body, self.challenge, fr, self.cam[0], cam_y=self.cam[1], scale=self.scale,
+                              best_record=r["best"] if r["best"] > 0.3 else None,
                               gen=r["gen"], title=f"{m.body.name} · {self.challenge} · {m.method}",
-                              dist_now=now, best_ever=r["best"] if r["best"] > -1e8 else None)
+                              dist_now=now, best_ever=r["best"] if r["best"] > -1e8 else None,
+                              trail=trail, footprints=footprints, ghosts=3 if self.show_rivals.get() else 0, method=m.method)
         self.world.show(img)
         if now_t - getattr(self, "_brain_t", 0) > 0.08:
             self._brain_t = now_t
